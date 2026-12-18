@@ -109,28 +109,83 @@ args = [
     "--features=with-wasm-entrypoint",
 ]
 
-[tasks."npm.build"]
+[tasks."npm.clean"]
+description = "Remove the npm bundle directory"
 script = '''
 #!/usr/bin/env bash
-cp ../README.md ../js/proj4.js ../js/pkg-bundle
-python3  << 'EOF'
-import json
-js = json.load(open("../js/pkg-bundle/package.json"))
-js["files"].extend(("proj4rs_bg.wasm.d.ts", "proj4.js"))
-json.dump(js, open("../js/pkg-bundle/package.json", "w"), indent=4)
+rm -rf ../js/pkg-bundle
+'''
+
+[tasks."npm.build"]
+description = "Build npm package content in js/pkg-bundle"
+dependencies = [
+    "npm.clean",
+    "wasm.bundle",
+]
+script = '''
+#!/usr/bin/env bash
+set -euo pipefail
+PKG=../js/pkg-bundle
+cp ../README.md $PKG/
+# With the bundler target there is no `init` function:
+# the wasm module is instantiated by the bundler on import.
+sed -e 's|"./pkg/proj4rs.js"|"./proj4rs.js"|' \
+    -e 's|^import init, \* as Proj from|import * as Proj from|' \
+    -e '/^await init();/d' \
+    ../js/proj4.js > $PKG/proj4.js
+grep -q '^import \* as Proj from "./proj4rs.js";' $PKG/proj4.js || {
+    echo "Failed to patch proj4.js imports" >&2; exit 1;
+}
+python3 - $PKG/package.json << 'EOF'
+import json, sys
+path = sys.argv[1]
+with open(path) as f:
+    js = json.load(f)
+files = js.setdefault("files", [])
+for name in ("proj4rs_bg.wasm.d.ts", "proj4.js", "README.md"):
+    if name not in files:
+        files.append(name)
+side_effects = js.setdefault("sideEffects", [])
+if "./proj4.js" not in side_effects:
+    side_effects.append("./proj4.js")
+with open(path, "w") as f:
+    json.dump(js, f, indent=4)
+    f.write("\n")
 EOF
 '''
+
+[tasks."npm.pack"]
+description = "Build npm package tarball"
+command = "npm"
+cwd = "../js/pkg-bundle"
+args = ["pack"]
 dependencies = [
-    "wasm.bundle"
+    "npm.build"
 ]
 
-[tasks."npm.publish"]
-command = "wasm-pack"
+[tasks."npm.publish.dry-run"]
+description = "Check npm package publication"
+command = "npm"
 cwd = "../js/pkg-bundle"
 args = [
     "publish",
     "--access=public",
+    "--dry-run",
+]
+dependencies = [
+    "npm.build"
+]
 
+[tasks."npm.publish"]
+description = "Publish npm package"
+command = "npm"
+cwd = "../js/pkg-bundle"
+args = [
+    "publish",
+    "--access=public",
+]
+dependencies = [
+    "npm.build"
 ]
 
 [tasks.manifest]
