@@ -404,8 +404,8 @@ mod local_tests {
     #[test]
     #[cfg(feature = "tiff")]
     fn test_ca_nrc_ntv2_0_panic() {
-        // Check fix for https://github.com/image-rs/image-tiff/issues/403
-        // from https://github.com/dmarteau/image-tiff/tree/stable-fix
+        // Tiled grid with PlanarConfiguration=2
+        // (was https://github.com/image-rs/image-tiff/issues/403 with the `tiff` crate)
         setup();
 
         const GRID: &str = "PROJ-data/ca_nrc/ca_nrc_ntv2_0.tif";

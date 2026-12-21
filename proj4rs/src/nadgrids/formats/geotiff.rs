@@ -15,17 +15,32 @@
 //! and/or sell copies of the Software, and to permit persons to whom the
 //! Software is furnished to do so, subject to the following conditions:
 //!
+//! The grid generation is fully asynchronous and works with any
+//! [`AsyncFileReader`]; the synchronous entry point [`read_tiff`] loads
+//! the whole stream in memory and drives the async reader with [`block_on`].
+//!
 
-use std::io::{Read, Seek};
+use std::future::Future;
+use std::io::Read;
+use std::ops::Range;
 
-use tiff::decoder::{Decoder, DecodingResult, DecodingSampleType};
-use tiff::tags::{self, Tag};
+use async_tiff::ImageFileDirectory;
+use async_tiff::decoder::DecoderRegistry;
+use async_tiff::error::{AsyncTiffError, AsyncTiffResult};
+use async_tiff::metadata::TiffMetadataReader;
+use async_tiff::reader::{AsyncFileReader, Endianness};
+use async_tiff::tags::{Compression, PhotometricInterpretation, PlanarConfiguration};
+use bytes::Bytes;
 
 use crate::errors::{Error, Result};
 use crate::log;
 use crate::math::consts::SEC_TO_RAD;
 use crate::nadgrids::grid::{Grid, GridId, Lp, REL_TOLERANCE_HGRIDSHIFT};
 use crate::nadgrids::{Catalog, header::Header};
+
+mod raster;
+
+use raster::read_raster;
 
 const DEG_TO_RAD: f64 = 1.0f64.to_radians();
 
@@ -40,28 +55,104 @@ pub(super) fn is_tiff<const N: usize>(size: usize, hdr: Header<N>) -> bool {
                 || (hdr.get_u8(3) == 0x2b && hdr.get_u8(2) == 0)))
 }
 
-const TIFFTAG_GEOPIXELSCALE: Tag = Tag::Unknown(33_550);
-const TIFFTAG_GEOTIEPOINTS: Tag = Tag::Unknown(33_922);
-const TIFFTAG_GEOTRANSMATRIX: Tag = Tag::Unknown(34_264);
+// =================
+// Sync bridge
+// =================
 
-/// GeoTiff reader
-pub(super) fn read_tiff<R: Read + Seek>(catalog: &Catalog, key: &str, read: &mut R) -> Result<()> {
-    let mut reader = Decoder::new(read)?;
+/// In-memory [`AsyncFileReader`]: every request resolves immediately.
+#[derive(Debug)]
+struct MemReader(Bytes);
 
-    for ifd_index in 0u32.. {
-        read_tiff_grid(catalog, key, &mut reader, ifd_index)?;
-        if !reader.more_images() {
-            break;
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl AsyncFileReader for MemReader {
+    async fn get_bytes(&self, range: Range<u64>) -> AsyncTiffResult<Bytes> {
+        let len = self.0.len() as u64;
+        if range.start > range.end || range.end > len {
+            return Err(AsyncTiffError::EndOfFile(
+                range.end.saturating_sub(range.start),
+                len.saturating_sub(range.start),
+            ));
         }
-        reader.next_image()?;
+        Ok(self.0.slice(range.start as usize..range.end as usize))
+    }
+}
+
+/// Minimal executor: run a future to completion on the current thread.
+///
+/// With [`MemReader`] the future never returns `Pending`, so this never
+/// parks; parking only happens with readers doing real asynchronous I/O.
+fn block_on<F: Future>(fut: F) -> F::Output {
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::thread::{self, Thread};
+
+    struct ThreadWaker(Thread);
+
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => return v,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
+
+/// GeoTiff reader (synchronous API)
+pub(super) fn read_tiff<R: Read>(catalog: &Catalog, key: &str, read: &mut R) -> Result<()> {
+    let mut buf = Vec::new();
+    read.read_to_end(&mut buf)?;
+    block_on(read_tiff_async(catalog, key, &MemReader(Bytes::from(buf))))
+}
+
+/// GeoTiff reader (asynchronous API)
+pub(crate) async fn read_tiff_async<F: AsyncFileReader>(
+    catalog: &Catalog,
+    key: &str,
+    reader: &F,
+) -> Result<()> {
+    let mut metadata_reader = TiffMetadataReader::try_open(reader).await?;
+    let endianness = metadata_reader.endianness();
+    let ifds = metadata_reader.read_all_ifds(reader).await?;
+
+    let registry = DecoderRegistry::default();
+    for (ifd_index, ifd) in ifds.iter().enumerate() {
+        read_tiff_grid(
+            catalog,
+            key,
+            reader,
+            &registry,
+            ifd,
+            endianness,
+            ifd_index as u32,
+        )
+        .await?;
     }
     Ok(())
 }
 
-fn read_tiff_grid<R: Read + Seek>(
+// =================
+// Grid
+// =================
+
+async fn read_tiff_grid<F: AsyncFileReader>(
     catalog: &Catalog,
     key: &str,
-    reader: &mut Decoder<R>,
+    reader: &F,
+    registry: &DecoderRegistry,
+    ifd: &ImageFileDirectory,
+    endianness: Endianness,
     ifd_index: u32,
 ) -> Result<()> {
     log::debug!("Reading TIFF Grid index {ifd_index} a {key}");
@@ -69,18 +160,15 @@ fn read_tiff_grid<R: Read + Seek>(
     // Skip reduced resolution images (overviews) and masks
     const FILETYPE_REDUCEDIMAGE: u32 = 0x1;
     const FILETYPE_MASK: u32 = 0x4;
-    if let Some(tag) = reader.find_tag(Tag::NewSubfileType)?
-        && tag.into_u32()? & (FILETYPE_REDUCEDIMAGE | FILETYPE_MASK) != 0
+    if let Some(v) = ifd.new_subfile_type()
+        && v & (FILETYPE_REDUCEDIMAGE | FILETYPE_MASK) != 0
     {
         log::debug!("Skipping IFD {ifd_index}: reduced resolution or mask image");
         return Ok(());
     }
 
     // Make sure that we have at least two samples per pixels
-    let Ok(samples) = reader.get_tag_u32(Tag::SamplesPerPixel) else {
-        return Err(Error::InvalidTiffGridFormat("Missing SamplePePixel tag"));
-    };
-
+    let samples = ifd.samples_per_pixel() as usize;
     if samples < 2 {
         if ifd_index == 0 {
             return Err(Error::InvalidTiffGridFormat("No enough samples"));
@@ -92,84 +180,45 @@ fn read_tiff_grid<R: Read + Seek>(
     }
 
     // Check accepted photometric value
-    if let Some(tag) = reader.find_tag(Tag::PhotometricInterpretation)?
-        && tag.into_u16()? != tags::PhotometricInterpretation::BlackIsZero.to_u16()
-    {
+    if ifd.photometric_interpretation() != PhotometricInterpretation::BlackIsZero {
         return Err(Error::InvalidTiffGridFormat(
             "Unsupported Photometric value",
         ));
     }
 
     // Wed don't want old JPEG
-    if let Some(tag) = reader.find_tag(Tag::Compression)?
-        && tag.into_u16()? == tags::CompressionMethod::JPEG.to_u16()
-    {
+    if ifd.compression() == Compression::JPEG {
         return Err(Error::InvalidTiffGridFormat(
             "Unsupported compression method",
         ));
     }
 
     // Get geokeys
-    let geokeys = match reader.get_tag_u16_vec(Tag::GeoKeyDirectoryTag) {
-        Err(_) => {
-            return Err(Error::InvalidTiffGridFormat("No GeoKeys tag"));
-        }
-        Ok(v) if v.len() < 4 || v.len() % 4 != 0 => {
-            return Err(Error::InvalidTiffGridFormat(
-                "Wrong number of values in Geokeys tag",
-            ));
-        }
-        Ok(v) => v,
+    let Some(geokeys) = ifd.geo_key_directory() else {
+        return Err(Error::InvalidTiffGridFormat("No GeoKeys tag"));
     };
 
-    if geokeys[0] != 1 {
-        return Err(Error::InvalidTiffGridFormat(
-            "Unsupported GeoTIFF major version",
-        ));
-    }
+    const MODEL_TYPE_PROJECTED: u16 = 1;
+    const MODEL_TYPE_GEOGRAPHIC: u16 = 2;
+    const RASTER_PIXEL_IS_AREA: u16 = 1;
 
-    // We only support GeoTIFF 1.0 and 1.1 atm
-    if geokeys[1] != 1 || geokeys[2] > 1 {
-        log::warn!("GeoTIFF {}.{} possibly not handled", geokeys[1], geokeys[2]);
-    }
-
-    let mut is_geographic = true;
-    let mut pixel_is_area = false;
-
-    let mut i = 4;
-    while i + 3 < geokeys.len() {
-        const GT_MODEL_TYPE_GEO_KEY: u16 = 1024;
-        const MODEL_TYPE_PROJECTED: u16 = 1;
-        const MODEL_TYPE_GEOGRAPHIC: u16 = 2;
-        const GT_RASTER_TYPE_GEO_KEY: u16 = 1025;
-        const RASTER_PIXEL_IS_AREA: u16 = 1;
-
-        match geokeys[i] {
-            GT_MODEL_TYPE_GEO_KEY => match geokeys[i + 3] {
-                MODEL_TYPE_GEOGRAPHIC => {}
-                MODEL_TYPE_PROJECTED => {
-                    is_geographic = false;
-                }
-                _ => {
-                    return Err(Error::InvalidTiffGridFormat(
-                        "Unsupported GTModelTypeGeoKey",
-                    ));
-                }
-            },
-            GT_RASTER_TYPE_GEO_KEY if geokeys[i + 3] == RASTER_PIXEL_IS_AREA => {
-                pixel_is_area = true;
-            }
-            _ => {}
+    let is_geographic = match geokeys.model_type {
+        None | Some(MODEL_TYPE_GEOGRAPHIC) => true,
+        Some(MODEL_TYPE_PROJECTED) => false,
+        Some(_) => {
+            return Err(Error::InvalidTiffGridFormat(
+                "Unsupported GTModelTypeGeoKey",
+            ));
         }
-        i += 4;
-    }
+    };
+    let pixel_is_area = geokeys.raster_type == Some(RASTER_PIXEL_IS_AREA);
 
     let mut hres;
     let mut vres;
     let mut west;
     let mut north;
 
-    if let Ok(matrix) = reader.get_tag_f64_vec(TIFFTAG_GEOTRANSMATRIX)
+    if let Some(matrix) = ifd.model_transformation()
         && matrix.len() == 16
     {
         if matrix[1] != 0. || matrix[4] != 0. {
@@ -182,35 +231,34 @@ fn read_tiff_grid<R: Read + Seek>(
         west = matrix[3];
         north = matrix[7];
     } else {
-        match reader.get_tag_f64_vec(TIFFTAG_GEOPIXELSCALE) {
-            Err(_) => {
+        match ifd.model_pixel_scale() {
+            None => {
                 return Err(Error::InvalidTiffGridFormat("No GeoPixelScale tag"));
             }
-            Ok(v) if v.len() != 3 => {
+            Some(v) if v.len() != 3 => {
                 return Err(Error::InvalidTiffGridFormat("Invalid GeoPixelScale size"));
             }
-            Ok(v) => {
+            Some(v) => {
                 hres = v[0];
                 vres = v[1];
             }
         }
 
-        match reader.get_tag_f64_vec(TIFFTAG_GEOTIEPOINTS) {
-            Err(_) => {
+        match ifd.model_tiepoint() {
+            None => {
                 return Err(Error::InvalidTiffGridFormat("No GeoTiePoints tag"));
             }
-            Ok(v) if v.len() != 6 => {
+            Some(v) if v.len() != 6 => {
                 return Err(Error::InvalidTiffGridFormat("Invalid GeoTiePoints size"));
             }
-            Ok(v) => {
+            Some(v) => {
                 west = v[3] - v[0] * hres;
                 north = v[4] + v[1] * vres;
             }
         }
     }
 
-    let (rowsize, nrows) = reader.dimensions()?;
-    let (rowsize, nrows) = (rowsize as usize, nrows as usize);
+    let (rowsize, nrows) = (ifd.image_width() as usize, ifd.image_height() as usize);
 
     if pixel_is_area {
         west += 0.5 * hres;
@@ -236,98 +284,53 @@ fn read_tiff_grid<R: Read + Seek>(
         vres = vres.to_radians();
     }
 
-    let layout = reader.image_buffer_layout()?;
-
-    let mut result = layout
-        .sample_type
-        .and_then(|sample_type| match sample_type {
-            DecodingSampleType::I16 => Some(DecodingResult::I16(vec![])),
-            DecodingSampleType::U16 => Some(DecodingResult::U16(vec![])),
-            DecodingSampleType::I32 => Some(DecodingResult::I32(vec![])),
-            DecodingSampleType::U32 => Some(DecodingResult::U32(vec![])),
-            DecodingSampleType::F32 => Some(DecodingResult::F32(vec![])),
-            DecodingSampleType::F64 => Some(DecodingResult::F64(vec![])),
-            _ => None,
-        })
-        .ok_or(Error::InvalidTiffGridFormat("Unsupported sample type"))?;
-
     // Read GDAL metadata
-    let metadata = Metadata::read(reader)?;
+    let metadata = Metadata::parse(ifd.gdal_metadata().unwrap_or_default().trim())?;
 
-    if metadata.lat_sample_idx as u32 >= samples || metadata.lon_sample_idx as u32 >= samples {
+    if metadata.lat_sample_idx as usize >= samples || metadata.lon_sample_idx as usize >= samples {
         return Err(Error::InvalidTiffGridFormat("Invalid sample index"));
     }
 
     // Samples layout: band interleaved (planar) or pixel interleaved (chunky)
-    const BAND_INTERLEAVED: u16 = 2;
-    let planar = match reader.find_tag(Tag::PlanarConfiguration)? {
-        Some(tag) => tag.into_u16()? == BAND_INTERLEAVED,
-        None => false,
-    };
+    let planar = ifd.planar_configuration() == PlanarConfiguration::Planar;
 
     // Read grid data
-    let _ = reader.read_image_to_buffer(&mut result)?;
+    let raster = read_raster(reader, registry, ifd, endianness).await?;
 
-    // Ensure everything was read
-    if result.as_buffer(0).byte_len() != layout.complete_len {
-        return Err(Error::InvalidTiffGridFormat("Grid size too big"));
-    }
+    // All non-TIFF grids have the first rows in the file being the one
+    // corresponding to the southern-most row. In GeoTIFF, the convention is
+    // *generally* different (when m_bottomUp == false), TIFF being an
+    // image-oriented image. If m_bottomUp == true, then we had GeoTIFF hints
+    // that the first row of the image is the southern-most
+    let gcount = nrows * rowsize;
+    let lat_sample = metadata.lat_sample_idx as usize;
+    let lon_sample = metadata.lon_sample_idx as usize;
 
-    #[allow(clippy::too_many_arguments)]
-    fn to_cvs<T: Into<f64> + Copy>(
-        v: Vec<T>,
-        nrows: usize,
-        rowsize: usize,
-        samples: usize,
-        planar: bool,
-        bottom_up: bool,
-        metadata: &Metadata,
-    ) -> Vec<Lp> {
-        // All non-TIFF grids have the first rows in the file being the one
-        // corresponding to the southern-most row. In GeoTIFF, the convention is
-        // *generally* different (when m_bottomUp == false), TIFF being an
-        // image-oriented image. If m_bottomUp == true, then we had GeoTIFF hints
-        // that the first row of the image is the southern-most
-        let gcount = nrows * rowsize;
-        let lat_sample = metadata.lat_sample_idx as usize;
-        let lon_sample = metadata.lon_sample_idx as usize;
-
-        // Index of sample `s` for grid node `i`
-        let index = |i: usize, s: usize| {
-            if planar {
-                // Samples are stored band after band
-                s * gcount + i
-            } else {
-                // Samples are interleaved for each node
-                i * samples + s
-            }
-        };
-
-        let unit_factor = metadata.unit_factor;
-        let node = |i: usize| Lp {
-            lam: v[index(i, lon_sample)].into() * unit_factor,
-            phi: v[index(i, lat_sample)].into() * unit_factor,
-        };
-
-        if !bottom_up {
-            // Follow NTv2 convention (southern-most is first row)
-            // NOTE: rows are reversed
-            (0..gcount).rev().map(node).collect()
+    // Index of sample `s` for grid node `i`
+    let index = |i: usize, s: usize| {
+        if planar {
+            // Samples are stored band after band
+            s * gcount + i
         } else {
-            (0..gcount).map(node).collect()
+            // Samples are interleaved for each node
+            i * samples + s
         }
-    }
-
-    let samples = samples as usize;
-    let mut cvs = match result {
-        DecodingResult::I16(v) => to_cvs(v, nrows, rowsize, samples, planar, bottom_up, &metadata),
-        DecodingResult::U16(v) => to_cvs(v, nrows, rowsize, samples, planar, bottom_up, &metadata),
-        DecodingResult::I32(v) => to_cvs(v, nrows, rowsize, samples, planar, bottom_up, &metadata),
-        DecodingResult::U32(v) => to_cvs(v, nrows, rowsize, samples, planar, bottom_up, &metadata),
-        DecodingResult::F32(v) => to_cvs(v, nrows, rowsize, samples, planar, bottom_up, &metadata),
-        DecodingResult::F64(v) => to_cvs(v, nrows, rowsize, samples, planar, bottom_up, &metadata),
-        _ => unreachable!(),
     };
+
+    let unit_factor = metadata.unit_factor;
+    let node = |i: usize| Lp {
+        lam: raster[index(i, lon_sample)] * unit_factor,
+        phi: raster[index(i, lat_sample)] * unit_factor,
+    };
+
+    let mut cvs: Vec<Lp> = if !bottom_up {
+        // Follow NTv2 convention (southern-most is first row)
+        // NOTE: rows are reversed
+        (0..gcount).rev().map(node).collect()
+    } else {
+        (0..gcount).map(node).collect()
+    };
+    drop(raster);
 
     // Apply scale
 
@@ -479,8 +482,6 @@ impl UnitType {
 }
 
 impl Metadata {
-    const TIFFTAG_GDAL_METADATA: Tag = Tag::Unknown(42112);
-
     fn parse_attributs(attr_str: &str) -> Option<(&str, Option<&str>, Option<&str>)> {
         let mut sample = None;
         let mut role = None;
@@ -497,15 +498,6 @@ impl Metadata {
             }
         }
         name.map(|name| (name, sample, role))
-    }
-
-    fn read<R: Read + Seek>(reader: &mut Decoder<R>) -> Result<Self> {
-        Self::parse(
-            reader
-                .get_tag_ascii_string(Self::TIFFTAG_GDAL_METADATA)
-                .unwrap_or_default()
-                .trim(),
-        )
     }
 
     fn parse(md: &str) -> Result<Self> {
@@ -714,6 +706,50 @@ mod tests {
         assert_eq!(chunky.cvs.len(), planar.cvs.len());
         for (i, (c, p)) in chunky.cvs.iter().zip(planar.cvs.iter()).enumerate() {
             assert_eq!((c.lam, c.phi), (p.lam, p.phi), "node {i}");
+        }
+    }
+
+    #[test]
+    fn tiff_layout_variants() {
+        // Tiled, big endian and predictor variants must give the same grid
+        // as the reference (stripped, planar, little endian, float predictor) one.
+        //
+        // Variants are derived from es_cat_icgc_100800401.tif with
+        // fixtures/make_tiff_variants.py:
+        // - _tiled_planar: tiled 16x16 (partial edge tiles), band interleaved,
+        //   deflate + floating point predictor (image-tiff#403 case)
+        // - _tiled_be: tiled 16x16, pixel interleaved, big endian, uncompressed
+        // - _strips_pred2_be: 5 rows per strip (truncated last strip), pixel interleaved,
+        //   big endian, deflate + horizontal predictor
+        setup();
+
+        let catalog = Catalog::default();
+        load_tiff!(&catalog, "es_cat_icgc_100800401.tif");
+        let reference = catalog
+            .find("es_cat_icgc_100800401.tif")
+            .unwrap()
+            .next()
+            .unwrap();
+
+        for name in [
+            "es_cat_icgc_100800401_tiled_planar.tif",
+            "es_cat_icgc_100800401_tiled_be.tif",
+            "es_cat_icgc_100800401_strips_pred2_be.tif",
+        ] {
+            load_tiff!(&catalog, name);
+            let grid = catalog.find(name).unwrap().next().unwrap();
+            assert_eq!(grid.cvs.len(), reference.cvs.len(), "{name}");
+            assert_eq!(
+                (grid.ll.lam, grid.ll.phi),
+                (reference.ll.lam, reference.ll.phi)
+            );
+            assert_eq!(
+                (grid.ur.lam, grid.ur.phi),
+                (reference.ur.lam, reference.ur.phi)
+            );
+            for (i, (g, r)) in grid.cvs.iter().zip(reference.cvs.iter()).enumerate() {
+                assert_eq!((g.lam, g.phi), (r.lam, r.phi), "{name}: node {i}");
+            }
         }
     }
 

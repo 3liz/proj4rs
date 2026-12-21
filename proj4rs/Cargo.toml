@@ -27,7 +27,9 @@ crs-definitions = { version = "0.6", optional = true, default-features = false, 
 geo-types = { version = "0.7.12", optional = true }
 log = { version = "0.4", optional = true }
 proj4rs-geodesic = { workspace = true }
-tiff = { version = "0.11" , optional = true }
+async-tiff = { version = "0.4", default-features = false, optional = true }
+async-trait = { version = "0.1", optional = true }
+bytes = { version = "1", optional = true }
 
 [dev-dependencies]
 approx = "0.5"
@@ -57,7 +59,7 @@ proj4js-compat = ["epsg-method-1028"]
 # Ellipsoidal Equidistant Cylindrical (eqc) as in PROJ >= 9.8
 epsg-method-1028 = []
 with-wasm-entrypoint = []
-tiff = ["dep:tiff"]
+tiff = ["dep:async-tiff", "dep:async-trait", "dep:bytes"]
 # no-op feature for keeping compatibility with 
 # downstream --features option
 aeqd = [] 

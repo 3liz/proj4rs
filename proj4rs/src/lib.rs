@@ -103,23 +103,9 @@
 //! Nadgrid support is still experimental.
 //! Currently, only Ntv2 multi grids and GeoTIFF grids are supported for native build and WASM.
 //!
-//! <div class="warning">
-//!
-//! The current release of the [tiff](https://crates.io/crates/tiff) crate (0.11)
-//! has an unfixed bug when decoding tiled TIFF with `PlanarConfiguration=2`
-//! (see [image-tiff#403](https://github.com/image-rs/image-tiff/issues/403)).
-//!
-//! Until a fixed version is released, GeoTIFF grid support (`tiff` feature) should
-//! rely on the patched branch. This workspace already does so with a `[patch.crates-io]`
-//! section in the root `Cargo.toml`; downstream crates should add the same to their
-//! own root manifest:
-//!
-//! ```toml
-//! [patch.crates-io]
-//! tiff = { git = "https://github.com/dmarteau/image-tiff.git", branch = "stable-fix" }
-//! ```
-//!
-//! </div>
+//! GeoTIFF grids (`tiff` feature) are read with the [async-tiff](https://crates.io/crates/async-tiff)
+//! crate. Both tiled and stripped layouts are supported, band (planar) or pixel interleaved,
+//! with Deflate, LZW or Zstd compression and horizontal or floating point predictors.
 //!
 
 mod datum_params;

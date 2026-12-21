@@ -7,6 +7,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## Unreleased
 
+### Changed
+
+* GeoTIFF grids (`tiff` feature) are read with the `async-tiff` crate instead of `tiff`.
+  The grid generation is asynchronous internally; the public API is unchanged.
+    - No more need for the patched `image-tiff` branch (`[patch.crates-io]` section)
+    - Stripped TIFFs are decoded by proj4rs, as `async-tiff` only reads tiled TIFFs
+
 ### Fixed
 
 * Precision of the spherical projections close to the poles, the equator and the

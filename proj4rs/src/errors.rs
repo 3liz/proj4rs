@@ -85,7 +85,7 @@ pub enum Error {
 
     #[cfg(feature = "tiff")]
     #[error("TIFF error")]
-    TiffError(#[from] tiff::TiffError),
+    TiffError(#[from] async_tiff::error::AsyncTiffError),
 
     #[cfg(feature = "tiff")]
     #[error("Invalid Tiff grid format: {0}")]
